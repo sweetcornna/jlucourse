@@ -89,6 +89,43 @@ fn is_allowed_upstream(url: &str) -> bool {
     }
 }
 
+/// 清洗上游响应里的 null 字段。吉大接口对"教师未定"等场景会下发
+/// `"SKJS":null` 之类的数据，而前端 CourseInfo 把 SKJS/KCM/JXBID 定义为
+/// 非 Option 的 String，serde 反序列化会直接报
+/// `invalid type: null, expected a string` 并中断整个课程列表加载。
+/// 这里把这些键的 null 替换为空字符串，递归处理整个响应树。
+fn sanitize_null_string_fields(v: &mut serde_json::Value) {
+    const NULLABLE_STRING_KEYS: [&str; 3] = ["SKJS", "KCM", "JXBID"];
+    match v {
+        serde_json::Value::Object(map) => {
+            for (k, val) in map.iter_mut() {
+                if val.is_null() && NULLABLE_STRING_KEYS.contains(&k.as_str()) {
+                    *val = serde_json::Value::String(String::new());
+                } else {
+                    sanitize_null_string_fields(val);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                sanitize_null_string_fields(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 课程列表类接口（已选/收藏）在无数据时上游可能返回 `"data":null`，
+/// 前端按 `Vec<CourseInfo>` 解析同样会崩（`invalid type: null, expected a
+/// sequence`），这里兜底为空数组。
+fn sanitize_list_endpoints(endpoint: &str, v: &mut serde_json::Value) {
+    if matches!(endpoint, "elective/select" | "sc/clazz/list")
+        && v.get("data").map(|d| d.is_null()).unwrap_or(false)
+    {
+        v["data"] = serde_json::Value::Array(vec![]);
+    }
+}
+
 async fn proxy_handler_get(
     req: HttpRequest,
     path: web::Path<String>,
@@ -342,9 +379,13 @@ async fn proxy_handler(
                     // 不记录响应正文（登录响应含会话 token）
                     debug!("Received {} bytes from upstream", text.len());
                     match serde_json::from_str::<serde_json::Value>(&text) {
-                        Ok(json_value) => HttpResponse::Ok()
-                            .content_type("application/json")
-                            .json(json_value),
+                        Ok(mut json_value) => {
+                            sanitize_null_string_fields(&mut json_value);
+                            sanitize_list_endpoints(&endpoint, &mut json_value);
+                            HttpResponse::Ok()
+                                .content_type("application/json")
+                                .json(json_value)
+                        }
                         Err(e) => {
                             warn!("Failed to parse response as JSON: {e}, returning raw text");
                             HttpResponse::Ok().content_type("text/plain").body(text)
@@ -370,7 +411,8 @@ async fn proxy_handler(
 
 #[cfg(test)]
 mod tests {
-    use super::is_allowed_upstream;
+    use super::{is_allowed_upstream, sanitize_list_endpoints, sanitize_null_string_fields};
+    use serde_json::json;
 
     #[test]
     fn allows_only_https_jlu_host() {
@@ -393,5 +435,37 @@ mod tests {
         )); // userinfo 伪装
         assert!(!is_allowed_upstream("file:///etc/passwd"));
         assert!(!is_allowed_upstream("not a url"));
+    }
+
+    #[test]
+    fn replaces_null_string_fields_recursively() {
+        let mut v = json!({
+            "code": 200,
+            "data": [
+                {"SKJS": null, "KCM": "体育Ⅰ", "JXBID": "af26923001[61", "teachingClassType": null, "secretVal": null},
+                {"nested": [{"SKJS": null}]}
+            ]
+        });
+        sanitize_null_string_fields(&mut v);
+        assert_eq!(v["data"][0]["SKJS"], "");
+        assert_eq!(v["data"][0]["KCM"], "体育Ⅰ");
+        assert_eq!(v["data"][0]["JXBID"], "af26923001[61");
+        // 非 String 字段的 null 保持原样（前端是 Option）
+        assert!(v["data"][0]["teachingClassType"].is_null());
+        assert!(v["data"][0]["secretVal"].is_null());
+        // 嵌套结构也要覆盖
+        assert_eq!(v["data"][1]["nested"][0]["SKJS"], "");
+    }
+
+    #[test]
+    fn backfills_null_data_on_list_endpoints() {
+        let mut v = json!({"code": 200, "msg": "ok", "data": null});
+        sanitize_list_endpoints("sc/clazz/list", &mut v);
+        assert!(v["data"].is_array());
+
+        let mut v2 = json!({"code": 200, "msg": "ok", "data": null});
+        sanitize_list_endpoints("auth/login", &mut v2);
+        // 非列表接口不动 data（登录响应的 data 是对象，null 也可能语义不同）
+        assert!(v2["data"].is_null());
     }
 }
