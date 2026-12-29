@@ -226,13 +226,11 @@ jobs:
           ls -la $ANDROID_HOME/ndk/
           ls -la $ANDROID_HOME/ndk/26.3.11579264/
 
-      - name: Cache build tools
+      - name: Cache trunk binary
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.cargo/bin/trunk
-            ~/.cargo/bin/cargo-tauri
-          key: build-tools-${{ runner.os }}-trunk-${{ env.TRUNK_VERSION }}-tauri-${{ env.TAURI_CLI_VERSION }}
+          path: ~/.cargo/bin/trunk
+          key: trunk-binary-${{ runner.os }}-${{ env.TRUNK_VERSION }}
 
       - name: Install tools
         run: |
@@ -245,9 +243,11 @@ jobs:
             ~/.cargo/bin/trunk --version
           fi
           
-          if [ ! -f ~/.cargo/bin/cargo-tauri ]; then
-            cargo install --version ${{ env.TAURI_CLI_VERSION }} tauri-cli --locked
-          fi
+          # The Rust cache may already contain a CLI from an older release.
+          curl -fsSL "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v${TAURI_CLI_VERSION}/cargo-tauri-x86_64-unknown-linux-gnu.tgz" -o "$RUNNER_TEMP/tauri-cli.tgz"
+          echo "057983293b14d88b29331f96b2e57ce9780f887e7a0b76e255844924f83118dc  $RUNNER_TEMP/tauri-cli.tgz" | sha256sum -c
+          tar -xzf "$RUNNER_TEMP/tauri-cli.tgz" -C "$HOME/.cargo/bin" cargo-tauri
+          cargo tauri --version
 
       - name: Setup Android signing (secret or ephemeral)
         run: |
@@ -306,6 +306,7 @@ jobs:
           
           # 重命名 APK
           find src-tauri/gen/android/app/build/outputs/apk/universal/release -name "*.apk" | while read apk; do
+            "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$apk" | grep -F "versionName='$VERSION'"
             cp "$apk" "artifacts/FunkyLesson-${VERSION}.apk"
           done
           
