@@ -1,6 +1,17 @@
 name: CI/CD
 
 on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build without publishing
+        required: true
+        type: string
+      platform:
+        description: Package to rebuild
+        required: true
+        type: choice
+        options: [windows, android, linux, macos-aarch64, macos-x86_64]
   push:
     branches: [ main ]
     tags:
@@ -8,7 +19,6 @@ on:
   pull_request:
     branches: [ main ]
 
-    # 添加必要的权限
 permissions:
   contents: write
   issues: write
@@ -18,6 +28,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   TRUNK_VERSION: 0.21.14
+  PACKAGE_TAG: ${{ inputs.tag || github.ref_name }}
   TAURI_CLI_VERSION: 2.8.3
 
 jobs:
@@ -27,6 +38,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
           submodules: recursive
 
       - uses: dtolnay/rust-toolchain@stable
@@ -49,39 +61,25 @@ jobs:
 
   build-desktop:
     name: Desktop Build
-    if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.platform != 'android')
     needs: quality
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: 'macos-latest'
-            args: '--target aarch64-apple-darwin'
-            target: 'aarch64-apple-darwin'
-            artifact-name: 'macos-aarch64'
-          - platform: 'macos-latest' 
-            args: '--target x86_64-apple-darwin'
-            target: 'x86_64-apple-darwin'
-            artifact-name: 'macos-x86_64'
-          - platform: 'ubuntu-22.04'
-            args: ''
-            target: ''
-            artifact-name: 'linux'
-          - platform: 'windows-latest'
-            args: ''
-            target: ''
-            artifact-name: 'windows'
+        artifact-name: ${{ fromJSON(inputs.platform && format('["{0}"]', inputs.platform) || '["macos-aarch64","macos-x86_64","linux","windows"]') }}
 
-    runs-on: ${{ matrix.platform }}
+    runs-on: ${{ startsWith(matrix.artifact-name, 'macos-') && 'macos-latest' || matrix.artifact-name == 'windows' && 'windows-latest' || 'ubuntu-22.04' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
 
       # 🎯 安装 Rust 并添加 WASM target（关键修复）
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin,wasm32-unknown-unknown' || 'wasm32-unknown-unknown' }}
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin,wasm32-unknown-unknown' || 'wasm32-unknown-unknown' }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -89,7 +87,7 @@ jobs:
           workspaces: './src-tauri -> target'
 
       - name: Install dependencies (ubuntu only)
-        if: matrix.platform == 'ubuntu-22.04'
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
@@ -112,8 +110,8 @@ jobs:
           if [[ "${{ runner.os }}" == "Windows" ]]; then
             # Windows 预编译版本
             curl -L "https://github.com/trunk-rs/trunk/releases/download/v${{ env.TRUNK_VERSION }}/trunk-x86_64-pc-windows-msvc.zip" -o trunk.zip
-            unzip trunk.zip
-            mv trunk.exe ~/.cargo/bin/
+            pwsh -NoProfile -Command 'Expand-Archive -LiteralPath trunk.zip -DestinationPath "$env:RUNNER_TEMP/trunk"'
+            mv "$RUNNER_TEMP/trunk/trunk.exe" ~/.cargo/bin/
           elif [[ "${{ runner.os }}" == "macOS" ]]; then
             # macOS 预编译版本
             curl -L "https://github.com/trunk-rs/trunk/releases/download/v${{ env.TRUNK_VERSION }}/trunk-x86_64-apple-darwin.tar.gz" -o trunk.tar.gz
@@ -133,7 +131,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          args: ${{ matrix.args }}
+          args: ${{ matrix.artifact-name == 'macos-aarch64' && '--target aarch64-apple-darwin' || matrix.artifact-name == 'macos-x86_64' && '--target x86_64-apple-darwin' || '' }}
           # Use a bundler that keeps .DirIcon and the desktop symlink relative to the AppDir.
           tauriScript: ${{ runner.os == 'Linux' && 'npx --yes @tauri-apps/cli@2.12.6' || '' }}
           # 不自动发布，手动处理 artifacts
@@ -144,7 +142,7 @@ jobs:
         shell: bash
         run: |
           # 提取版本号（去掉 'v' 前缀）
-          VERSION="${{ github.ref_name }}"
+          VERSION="$PACKAGE_TAG"
           VERSION="${VERSION#v}"
           
           mkdir -p artifacts
@@ -190,11 +188,13 @@ jobs:
 
   build-android:
     name: Android Build  
-    if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || inputs.platform == 'android'
     needs: quality
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
 
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -205,7 +205,7 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
         with:
-          cache-disabled: false
+          packages: 'platform-tools platforms;android-34 build-tools;34.0.0 ndk;26.3.11579264'
 
       # 🎯 Android 构建也需要 WASM target（关键修复）
       - name: Setup Rust
@@ -219,9 +219,6 @@ jobs:
       # 🔧 修复 NDK 安装和环境变量设置
       - name: Install and setup Android NDK
         run: |
-          # 安装 NDK
-          yes | sdkmanager "ndk;26.3.11579264"
-          
           # 设置环境变量
           echo "NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264" >> $GITHUB_ENV
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/26.3.11579264" >> $GITHUB_ENV
@@ -304,7 +301,7 @@ jobs:
       - name: Collect and rename Android artifacts
         run: |
           # 提取版本号（去掉 'v' 前缀）
-          VERSION="${{ github.ref_name }}"
+          VERSION="$PACKAGE_TAG"
           VERSION="${VERSION#v}"
           
           mkdir -p artifacts
@@ -337,8 +334,7 @@ jobs:
 
   release:
     name: Release
-    # always() 让本任务在个别平台构建失败时仍发布已成功的产物
-    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') }}
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [build-desktop, build-android]
     runs-on: ubuntu-latest
     steps:
@@ -362,7 +358,7 @@ jobs:
       - name: Generate checksums and release notes
         id: release-notes
         run: |
-          VERSION="${{ github.ref_name }}"
+          VERSION="$PACKAGE_TAG"
           
           # 生成 SHA256 校验和文件
           cd release-files
