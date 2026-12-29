@@ -134,6 +134,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           args: ${{ matrix.args }}
+          # Use a bundler that keeps .DirIcon and the desktop symlink relative to the AppDir.
+          tauriScript: ${{ runner.os == 'Linux' && 'npx --yes @tauri-apps/cli@2.12.6' || '' }}
           # 不自动发布，手动处理 artifacts
           uploadReleaseAssets: false
 
@@ -168,6 +170,8 @@ jobs:
               ext="${file##*.}"
               if [[ "$ext" == "gz" ]]; then
                 cp "$file" "artifacts/FunkyLesson-${VERSION}-linux.tar.gz"
+              elif [[ "$ext" == "AppImage" ]]; then
+                cp "$file" "artifacts/FunkyLesson-${VERSION}-$(uname -m).AppImage"
               else
                 cp "$file" "artifacts/FunkyLesson-${VERSION}-linux.${ext}"
               fi
